@@ -1,13 +1,22 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getClient } from "../client.js";
-import { autoTrackUrls } from "./auto-track-urls.js";
+import { addTestBannerToFlex } from "./test-banner.js";
 
 export function registerSendMessage(server: McpServer): void {
   server.tool(
     "send_message",
-    "Send a text, image, or flex message to a specific friend. Use messageType 'image' for standalone image messages, 'flex' for rich card layouts.",
+    "Send a text, image, or flex message to a specific friend. Use messageType 'image' for standalone image messages, 'flex' for rich card layouts. Reuse the same idempotencyKey and arguments when retrying a lost reply; without a key, retries can duplicate messages.",
     {
+      idempotencyKey: z
+        .string()
+        .trim()
+        .min(1)
+        .max(255)
+        .optional()
+        .describe(
+          "Stable key for one intended send, retained per friend by the API. Reuse it with unchanged arguments on retries; use a new key only for a new intended send. If delivery requires review, check delivery instead of changing the key.",
+        ),
       friendId: z.string().describe("The friend's ID to send the message to"),
       content: z
         .string()
@@ -32,8 +41,23 @@ export function registerSendMessage(server: McpServer): void {
         .describe(
           "Mark as test send. Prepends 【テスト配信】 to text messages, adds test banner to flex messages.",
         ),
+      trackLinks: z
+        .boolean()
+        .default(true)
+        .describe(
+          "Set false to disable automatic URL shortening (/t/ tracking links). URLs are sent as-is. Default true.",
+        ),
     },
-    async ({ friendId, content, messageType, altText, isTest }) => {
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    async ({
+      friendId,
+      content,
+      messageType,
+      altText,
+      isTest,
+      trackLinks,
+      idempotencyKey,
+    }) => {
       try {
         const client = getClient();
 
@@ -43,39 +67,20 @@ export function registerSendMessage(server: McpServer): void {
           if (messageType === "text") {
             finalContent = `【テスト配信】\n${content}`;
           } else if (messageType === "flex") {
-            try {
-              const flex = JSON.parse(content);
-              // Wrap in a carousel with a test banner
-              finalContent = JSON.stringify({
-                type: "bubble",
-                header: {
-                  type: "box",
-                  layout: "vertical",
-                  backgroundColor: "#FFE066",
-                  paddingAll: "8px",
-                  contents: [{ type: "text", text: "⚠️ テスト配信", size: "sm", weight: "bold", color: "#333", align: "center" }],
-                },
-                ...(flex.type === "bubble" ? { body: flex.body, footer: flex.footer } : { body: { type: "box", layout: "vertical", contents: [{ type: "text", text: "テスト配信", wrap: true }] } }),
-              });
-            } catch {
-              finalContent = content;
-            }
+            // 元の Flex を保ったまま、各 bubble の header にテストバナーを足す。
+            finalContent = addTestBannerToFlex(content);
           }
         }
 
-        // Auto-track URLs in flex messages
-        const { content: trackedContent } = await autoTrackUrls(
-          client,
-          finalContent,
-          messageType,
-          `DM to ${friendId.slice(0, 8)}`,
-        );
-
+        // URL の短縮 (auto-track) は worker が送信時に行う (friend の所属アカウント
+        // 付きでリンクを所有させるため、ここでは変換しない)。trackLinks=false は
+        // API に渡して worker 側の短縮もスキップさせる。
         const result = await client.friends.sendMessage(
           friendId,
-          trackedContent,
+          finalContent,
           messageType,
           altText,
+          { trackLinks, idempotencyKey },
         );
         return {
           content: [
