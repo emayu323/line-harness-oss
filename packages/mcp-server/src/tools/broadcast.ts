@@ -1,13 +1,19 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getClient } from "../client.js";
-import { autoTrackUrls } from "./auto-track-urls.js";
 
 export function registerBroadcast(server: McpServer): void {
   server.tool(
     "broadcast",
-    "Send a broadcast message to all friends, a specific tag group, or a filtered segment. Creates and immediately sends the broadcast.",
+    "Send a broadcast message to all friends, a specific tag group, or a filtered segment. Creates and immediately sends the broadcast. Reuse the same idempotencyKey and arguments when retrying a lost reply; without a key, retries can duplicate broadcasts.",
     {
+      idempotencyKey: z
+        .string()
+        .uuid()
+        .optional()
+        .describe(
+          "UUID for one intended broadcast, shared across the API database. Reuse it with unchanged arguments on retries; use a new UUID only for a new intended broadcast. Keep the broadcast record to preserve deduplication. URL tracking can make a retry return a conflict even with unchanged arguments; check broadcast status after errors and never switch to a new key to retry an uncertain send.",
+        ),
       title: z
         .string()
         .describe("Internal title for this broadcast (not shown to users)"),
@@ -47,7 +53,14 @@ export function registerBroadcast(server: McpServer): void {
         .string()
         .optional()
         .describe("LINE account ID (uses default if omitted)"),
+      trackLinks: z
+        .boolean()
+        .default(true)
+        .describe(
+          "Set false to disable automatic URL shortening (/t/ tracking links). URLs are sent as-is. Default true.",
+        ),
     },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     async ({
       title,
       messageType,
@@ -58,6 +71,8 @@ export function registerBroadcast(server: McpServer): void {
       scheduledAt,
       altText,
       accountId,
+      trackLinks,
+      idempotencyKey,
     }) => {
       try {
         const client = getClient();
@@ -125,27 +140,32 @@ export function registerBroadcast(server: McpServer): void {
             };
           }
 
-          const { content: trackedContent } = await autoTrackUrls(
-            client,
-            messageContent,
-            messageType,
-            title,
-          );
-
+          // URL の短縮 (auto-track) は worker が送信時に行う (broadcast の
+          // line_account_id 付きでリンクを所有させるため、ここでは変換しない。
+          // 事前に変換すると draft/scheduled で trackLinks を OFF に切り替えても
+          // 短縮済み URL のまま送られてしまう)。
           const broadcast = await client.broadcasts.create({
             title: `[SEGMENT] ${title}`,
             messageType,
-            messageContent: trackedContent,
+            messageContent,
             targetType: "all",
             lineAccountId: accountId,
             altText,
+            trackLinks,
+            idempotencyKey,
           });
 
           try {
-            const result = await client.broadcasts.sendToSegment(
-              broadcast.id,
-              parsedConditions,
-            );
+            // A keyed create replays the current record. Never start it again
+            // after the API has already accepted or completed the send.
+            const result =
+              idempotencyKey &&
+              (broadcast.status === "sending" || broadcast.status === "sent")
+                ? broadcast
+                : await client.broadcasts.sendToSegment(
+                    broadcast.id,
+                    parsedConditions,
+                  );
             return {
               content: [
                 {
@@ -159,34 +179,35 @@ export function registerBroadcast(server: McpServer): void {
               ],
             };
           } catch (sendError) {
-            await client.broadcasts.delete(broadcast.id).catch(() => {});
+            // A failed response may hide an accepted send. Deleting the keyed
+            // record would erase deduplication and let a retry create it again.
+            if (!idempotencyKey) {
+              await client.broadcasts.delete(broadcast.id).catch(() => {});
+            }
             throw sendError;
           }
         }
 
-        // Auto-track URLs in flex messages
-        const { content: trackedContent, trackedUrls } = await autoTrackUrls(
-          client,
-          messageContent,
-          messageType,
-          title,
-        );
-
+        // URL の短縮 (auto-track) は worker が送信時に行う (上の segment 経路と同じ理由)。
         // At this point targetType is guaranteed to be 'all' or 'tag' (segment handled above)
         const broadcast = await client.broadcasts.create({
           title,
           messageType,
-          messageContent: trackedContent,
+          messageContent,
           targetType: targetType as "all" | "tag",
           targetTagId,
           scheduledAt,
           lineAccountId: accountId,
           altText,
+          trackLinks,
+          idempotencyKey,
         });
 
-        const result = scheduledAt
-          ? broadcast
-          : await client.broadcasts.send(broadcast.id);
+        const result =
+          scheduledAt ||
+          (idempotencyKey && (broadcast.status === "sending" || broadcast.status === "sent"))
+            ? broadcast
+            : await client.broadcasts.send(broadcast.id);
 
         return {
           content: [
